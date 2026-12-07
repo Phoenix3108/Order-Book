@@ -1,0 +1,82 @@
+#include "orderbook.h"
+#include <iostream>
+
+void OrderBook::addLimit(int id, Side side, int price, int qty)
+{
+    // (matching goes here later; today every order just rests in the book)
+    BookSide& book = (side == Side::Buy) ? m_bids : m_asks;
+    Level& level = book[price];                      // creates the level if it doesn't exist
+    level.push_back(Order { id, side, price, qty }); // back of the queue = latest arrival
+
+    Level::iterator it = level.end();
+    --it;                                            // iterator to the order we just added
+    m_index[id] = OrderLocation { side, price, it };
+}
+
+bool OrderBook::cancel(int id)
+{
+    std::unordered_map<int, OrderLocation>::iterator found = m_index.find(id);  // find once
+    if (found == m_index.end())
+        return false;
+    OrderLocation loc = found->second;
+    m_index.erase(found);
+
+    BookSide& book = (loc.side == Side::Buy) ? m_bids : m_asks;   // the real map, not a copy
+    Level& level = book[loc.price];
+    level.erase(loc.it);
+    if (level.empty())
+        book.erase(loc.price);                       // a level exists only while it has orders
+    return true;
+}
+
+bool OrderBook::hasBid() const { return !m_bids.empty(); }
+bool OrderBook::hasAsk() const { return !m_asks.empty(); }
+
+int OrderBook::bestBid() const
+{
+    // highest bid = the LAST key of m_bids (callers should check hasBid() first)
+    if (hasBid())
+        return m_bids.rbegin()->first;
+    return 0;
+}
+
+int OrderBook::bestAsk() const
+{
+    // lowest ask = the FIRST key of m_asks (callers should check hasAsk() first)
+    if (hasAsk())
+        return m_asks.begin()->first;
+    return 0;
+}
+
+int OrderBook::volumeAt(Side side, int price) const
+{
+    const BookSide& book = (side == Side::Buy) ? m_bids : m_asks;   // a reference, not a copy
+    BookSide::const_iterator lv = book.find(price);                 // look it up once
+    if (lv == book.end())
+        return 0;
+
+    int sum = 0;
+    for (const Order& o : lv->second)      // read each order, no copies
+        sum += o.qty;
+    return sum;
+}
+
+void OrderBook::print() const
+{
+    std::cout << "---- SELL (asks), highest first ----\n";
+    for (BookSide::const_reverse_iterator lv = m_asks.rbegin(); lv != m_asks.rend(); ++lv)
+    {
+        std::cout << lv->first << " :";
+        for (const Order& o : lv->second)
+            std::cout << " #" << o.id << "(" << o.qty << ")";
+        std::cout << "\n";
+    }
+    std::cout << "---- BUY (bids), highest first ----\n";
+    for (BookSide::const_reverse_iterator lv = m_bids.rbegin(); lv != m_bids.rend(); ++lv)
+    {
+        std::cout << lv->first << " :";
+        for (const Order& o : lv->second)
+            std::cout << " #" << o.id << "(" << o.qty << ")";
+        std::cout << "\n";
+    }
+}
