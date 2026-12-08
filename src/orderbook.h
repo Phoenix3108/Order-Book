@@ -2,6 +2,14 @@
 #include <list>
 #include <map>
 #include <unordered_map>
+#include <vector>
+
+struct Trade{
+    int incomingId {};
+    int restingId {};
+    int price {};
+    int qty {};
+};
 
 enum class Side { Buy, Sell };          // a type with exactly two values
 
@@ -23,7 +31,7 @@ struct OrderLocation {                   // what the id map remembers
 
 class OrderBook {
 public:
-    void addLimit(int id, Side side, int price, int qty);  // today: no matching yet
+    std::vector<Trade> addLimit(int id, Side side, int price, int qty);
     bool cancel(int id);                                    // false if id not found
     bool hasBid() const;
     bool hasAsk() const;

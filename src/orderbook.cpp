@@ -1,16 +1,54 @@
 #include "orderbook.h"
 #include <iostream>
+#include <algorithm>
 
-void OrderBook::addLimit(int id, Side side, int price, int qty)
+std::vector<Trade> OrderBook::addLimit(int id, Side side, int price, int qty)
 {
-    // (matching goes here later; today every order just rests in the book)
-    BookSide& book = (side == Side::Buy) ? m_bids : m_asks;
-    Level& level = book[price];                      // creates the level if it doesn't exist
-    level.push_back(Order { id, side, price, qty }); // back of the queue = latest arrival
+    std::vector<Trade> trades{};
+    if(side == Side::Buy)
+    {
+        while(qty>0 && hasAsk() && bestAsk() <= price)
+        {
+            BookSide::iterator lv=m_asks.begin();
+            Order& resting = lv->second.front();
+            int fill =std::min(qty,resting.qty);
+            trades.push_back({id,resting.id,resting.price,fill});
+            qty-=fill;
+            resting.qty-=fill;
+            if(resting.qty==0)
+            {
+                cancel(resting.id);
+            }
+        }
+    }
+    else if(side == Side::Sell)
+    {
+        while(qty>0 && hasBid() && bestBid() >= price)
+        {
+            BookSide::reverse_iterator lv=m_bids.rbegin();
+            Order& resting = lv->second.front();
+            int fill =std::min(qty,resting.qty);
+            trades.push_back({id,resting.id,resting.price,fill});
+            qty-=fill;
+            resting.qty-=fill;
+            if(resting.qty==0)
+            {
+                cancel(resting.id);
+            }
+        }
+    }
+    if(qty>0)
+    {
+        BookSide& book = (side == Side::Buy) ? m_bids : m_asks;
+        Level& level = book[price];                      // creates the level if it doesn't exist
+        level.push_back(Order { id, side, price, qty }); // back of the queue = latest arrival
 
-    Level::iterator it = level.end();
-    --it;                                            // iterator to the order we just added
-    m_index[id] = OrderLocation { side, price, it };
+        Level::iterator it = level.end();
+        --it;                                            // iterator to the order we just added
+        m_index[id] = OrderLocation { side, price, it };
+    }
+
+    return trades;
 }
 
 bool OrderBook::cancel(int id)
