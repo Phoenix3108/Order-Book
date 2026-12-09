@@ -40,6 +40,7 @@ public:
     void print() const;
     std::vector<Trade> addLimit(int id, Side side, int price, int qty);
     std::vector<Trade> addMarket(int id, Side side, int qty);
+    bool reduce(int id, int byQty);
 
 private:
     BookSide m_bids;

@@ -97,5 +97,36 @@ int main()
     check(mk.volumeAt(Side::Buy, 5000) == 30, "#4 keeps 30");
     check(mk.volumeAt(Side::Buy, 4975) == 300, "49.75 untouched");
     mk.print();
+
+        // ---- reduce tests (fresh book = README starting book) ----
+    OrderBook rd;
+    rd.addLimit(7, Side::Sell, 5050, 200);
+    rd.addLimit(3, Side::Sell, 5025, 50);
+    rd.addLimit(9, Side::Sell, 5025, 30);
+    rd.addLimit(1, Side::Buy, 5000, 100);
+    rd.addLimit(4, Side::Buy, 5000, 50);
+    rd.addLimit(2, Side::Buy, 4975, 300);
+
+    check(rd.reduce(1, 60), "reduce #1 by 60");
+    check(rd.volumeAt(Side::Buy, 5000) == 90, "50.00 level now 40 + 50 = 90");
+    check(!rd.reduce(99, 10), "reduce unknown id fails");
+    check(!rd.reduce(1, 0), "reduce by 0 fails");
+    check(!rd.reduce(1, -5), "reduce by negative fails");
+    check(rd.volumeAt(Side::Buy, 5000) == 90, "failed reduces changed nothing");
+
+    // #1 kept its place: a SELL 60 @ 50.00 hits #1 (40) first, then #4 (20)
+    std::vector<Trade> rt = rd.addLimit(30, Side::Sell, 5000, 60);
+    check(rt.size() == 2, "#30 makes 2 trades");
+    check(rt[0].restingId == 1 && rt[0].qty == 40, "40 with #1 (kept its place)");
+    check(rt[1].restingId == 4 && rt[1].qty == 20, "20 with #4");
+    check(rd.volumeAt(Side::Buy, 5000) == 30, "#4 keeps 30");
+
+    // reducing by all of it (or more) = cancel
+    check(rd.reduce(4, 30), "reduce #4 by its full 30");
+    check(rd.volumeAt(Side::Buy, 5000) == 0 && rd.bestBid() == 4975, "50.00 level gone");
+    check(!rd.cancel(4), "#4 is gone from the index");
+    check(rd.reduce(2, 500), "reduce #2 by more than it has");
+    check(!rd.hasBid(), "bids now empty");
+    rd.print();
     return 0;
 }

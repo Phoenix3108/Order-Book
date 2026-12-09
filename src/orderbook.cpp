@@ -78,6 +78,20 @@ bool OrderBook::cancel(int id)
     return true;
 }
 
+bool OrderBook::reduce(int id, int byQty)
+{
+    if(byQty <= 0) return false;
+    std::unordered_map<int, OrderLocation>::iterator found=m_index.find(id);
+    if(found == m_index.end()) return false;
+    if(found->second.it->qty <= byQty) 
+    {
+        cancel(id);
+        return true;
+    }
+    found->second.it->qty -= byQty;
+    return true;
+}
+
 bool OrderBook::hasBid() const { return !m_bids.empty(); }
 bool OrderBook::hasAsk() const { return !m_asks.empty(); }
 
