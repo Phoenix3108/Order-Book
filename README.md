@@ -16,11 +16,17 @@ Each order has 4 fields:
 - **An id map for cancel:** `std::unordered_map<int, OrderLocation>`, where `OrderLocation` stores the order's side, its price, and a `std::list<Order>::iterator` pointing at it. With these, a cancel jumps straight to the order (no searching through the list) and knows which map and price level to tidy up afterwards.
 
 ## Operations
-1. **add (limit order):** while the new order still has quantity and the best level on the opposite side crosses its price (a BUY crosses if its price ≥ best ask; a SELL crosses if its price ≤ best bid), trade with the order at the front of that level. Each trade happens at the waiting order's price, for the smaller of the two quantities. Filled orders are removed, and empty levels are removed. Whatever quantity is left joins the back of the queue at its own price on its own side, and is recorded in the id map.
-2. **cancel:** look up the id in the id map to get its side, price and list iterator; erase the order from that list; if the list is now empty, erase that price level from the map; erase the id from the id map.
-3. **best bid:** the highest price any buyer will pay = the **last** key of `bids` (`bids.rbegin()`).
-4. **best ask:** the lowest price any seller will accept = the **first** key of `asks` (`asks.begin()`).
-5. **Planned for v1 as well:** market orders (match immediately at the best available prices, never rest in the book), and reduce-quantity (lowers an order's quantity while keeping its place in the queue).
+Every function that can trade returns a `std::vector<Trade>`, one `Trade` per fill: `{ incomingId, restingId, price, qty }`. A trade always happens at the resting (waiting) order's price.
+
+1. **`addLimit(id, side, price, qty)` (limit order):** while the new order still has quantity and the best level on the opposite side crosses its price (a BUY crosses if its price ≥ best ask; a SELL crosses if its price ≤ best bid), trade with the order at the front of that level, for the smaller of the two quantities. Filled orders are removed, and empty levels are removed. Whatever quantity is left joins the back of the queue at its own price on its own side, and is recorded in the id map.
+2. **`addMarket(id, side, qty)` (market order):** "fill as much as possible right now, at any price". It runs the same matching loop with an extreme price (`INT_MAX` for a BUY, `INT_MIN` for a SELL), so every level on the opposite side crosses. A market order **never rests**: if the opposite side runs out first, the unfilled quantity is dropped.
+3. **`cancel(id)`:** look up the id in the id map to get its side, price and list iterator; erase the order from that list; if the list is now empty, erase that price level from the map; erase the id from the id map. Returns `false` if the id is not in the book.
+4. **`reduce(id, byQty)`:** lowers an order's quantity by `byQty` **and keeps its place in the queue** (taking less can only help the orders behind it). The id map's iterator reaches the order directly, so no searching. Reducing by the whole quantity or more is the same as a cancel. Returns `false` for an unknown id or `byQty ≤ 0`.
+5. **`changePrice(id, newPrice)`:** the order **loses its place**: it is cancelled and added again as a new limit order at the new price, at the back of that level's queue. If the new price crosses the other side, it trades immediately, like any new order. Same price or unknown id: nothing changes.
+6. **best bid:** the highest price any buyer will pay = the **last** key of `bids` (`bids.rbegin()`).
+7. **best ask:** the lowest price any seller will accept = the **first** key of `asks` (`asks.begin()`).
+
+Inside the class, `addLimit` and `addMarket` share one private function, `match(id, side, price, qty)`, which runs the matching loop and passes the remaining `qty` back by reference. The only difference between them is what happens to the leftover: `addLimit` rests it, `addMarket` drops it.
 
 ## Rules
 **Price-time priority:** orders are matched in two steps. First by price (the best price first), which the sorted map handles. Then, within one price, by time of arrival (earliest first), which the list's order handles.
@@ -58,6 +64,13 @@ SELL (asks)
 BUY (bids)
 ```
 If a new order does not cross (e.g. BUY 70 @ 49.90), no trade happens: a new 49.90 level is created on the BUY side and the order waits there.
+
+## Build and test
+In WSL, from the repo folder:
+```
+cmake -S . -B build && cmake --build build && ./build/orderbook
+```
+`src/main.cpp` runs 68 PASS/FAIL checks: resting orders and cancel, the worked example above, partial fills on both sides, market orders (including one into an empty side), reduce, and price changes that do and don't trade.
 
 ## Roadmap
 - **v1:** correct and tested (`std::map` + `std::list` + `std::unordered_map`)
