@@ -81,7 +81,7 @@ bool OrderBook::cancel(int id)
 bool OrderBook::reduce(int id, int byQty)
 {
     if(byQty <= 0) return false;
-    std::unordered_map<int, OrderLocation>::iterator found=m_index.find(id);
+    std::unordered_map<int, OrderLocation>::iterator found = m_index.find(id);
     if(found == m_index.end()) return false;
     if(found->second.it->qty <= byQty) 
     {
@@ -90,6 +90,18 @@ bool OrderBook::reduce(int id, int byQty)
     }
     found->second.it->qty -= byQty;
     return true;
+}
+
+std::vector<Trade> OrderBook::changePrice(int id, int newPrice)
+{
+    std::vector<Trade> trades {};
+    std::unordered_map<int, OrderLocation>::iterator found = m_index.find(id);
+    if(found == m_index.end()) return trades;
+    if(newPrice == found->second.price) return trades;
+    Side side = found->second.side;
+    int qty = found->second.it->qty;
+    cancel(id);
+    return addLimit(id,side,newPrice,qty);
 }
 
 bool OrderBook::hasBid() const { return !m_bids.empty(); }

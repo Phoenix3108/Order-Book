@@ -128,5 +128,49 @@ int main()
     check(rd.reduce(2, 500), "reduce #2 by more than it has");
     check(!rd.hasBid(), "bids now empty");
     rd.print();
+
+        // ---- price change tests ----
+    // (a) #4 moves down 50.00 -> 49.75: no trade, goes to the BACK of 49.75
+    OrderBook pa;
+    pa.addLimit(7, Side::Sell, 5050, 200);
+    pa.addLimit(3, Side::Sell, 5025, 50);
+    pa.addLimit(9, Side::Sell, 5025, 30);
+    pa.addLimit(1, Side::Buy, 5000, 100);
+    pa.addLimit(4, Side::Buy, 5000, 50);
+    pa.addLimit(2, Side::Buy, 4975, 300);
+
+    std::vector<Trade> pa1 = pa.changePrice(4, 4975);
+    check(pa1.empty(), "#4 to 49.75: no trades");
+    check(pa.volumeAt(Side::Buy, 5000) == 100, "50.00 now only #1");
+    check(pa.volumeAt(Side::Buy, 4975) == 350, "49.75 now #2 + #4");
+    // SELL 400 @ 49.75 takes #1 (100) then #2 (300) and stops: #4 is behind #2
+    std::vector<Trade> pa2 = pa.addLimit(40, Side::Sell, 4975, 400);
+    check(pa2.size() == 2, "#40 makes 2 trades");
+    check(pa2[0].restingId == 1 && pa2[0].qty == 100, "100 with #1");
+    check(pa2[1].restingId == 2 && pa2[1].qty == 300, "300 with #2 (ahead of #4)");
+    check(pa.volumeAt(Side::Buy, 4975) == 50, "#4 untouched, last in queue");
+
+    // (b) #1 moves up 50.00 -> 50.25: crosses, trades like a new order
+    OrderBook pb;
+    pb.addLimit(7, Side::Sell, 5050, 200);
+    pb.addLimit(3, Side::Sell, 5025, 50);
+    pb.addLimit(9, Side::Sell, 5025, 30);
+    pb.addLimit(1, Side::Buy, 5000, 100);
+    pb.addLimit(4, Side::Buy, 5000, 50);
+    pb.addLimit(2, Side::Buy, 4975, 300);
+
+    std::vector<Trade> pb1 = pb.changePrice(1, 5025);
+    check(pb1.size() == 2, "#1 to 50.25: 2 trades");
+    check(pb1[0].incomingId == 1 && pb1[0].restingId == 3 && pb1[0].qty == 50, "50 with #3");
+    check(pb1[1].restingId == 9 && pb1[1].qty == 30, "30 with #9");
+    check(pb.bestBid() == 5025 && pb.volumeAt(Side::Buy, 5025) == 20, "#1 rests 20 @ 50.25");
+    check(pb.volumeAt(Side::Buy, 5000) == 50, "50.00 still has #4");
+    check(pb.bestAsk() == 5050, "best ask now 50.50");
+
+    // (c) nothing happens for an unknown id or the same price
+    check(pb.changePrice(99, 5000).empty(), "unknown id: no trades");
+    check(pb.changePrice(4, 5000).empty(), "same price: no trades");
+    check(pb.volumeAt(Side::Buy, 5000) == 50 && pb.cancel(4), "#4 still there after same-price change");
+    pb.print();
     return 0;
 }
