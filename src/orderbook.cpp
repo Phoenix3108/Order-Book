@@ -1,8 +1,9 @@
 #include "orderbook.h"
 #include <iostream>
 #include <algorithm>
+#include <climits> 
 
-std::vector<Trade> OrderBook::addLimit(int id, Side side, int price, int qty)
+std::vector<Trade> OrderBook::match(int id, Side side, int price, int& qty)
 {
     std::vector<Trade> trades{};
     if(side == Side::Buy)
@@ -37,6 +38,16 @@ std::vector<Trade> OrderBook::addLimit(int id, Side side, int price, int qty)
             }
         }
     }
+    return trades;
+}
+std::vector<Trade> OrderBook::addMarket(int id, Side side, int qty)
+{
+    int price=(side==Side::Buy)?INT_MAX:INT_MIN;
+    return match(id,side,price,qty);
+}
+std::vector<Trade> OrderBook::addLimit(int id, Side side, int price, int qty)
+{
+    std::vector<Trade> trades {match(id,side,price,qty)};
     if(qty>0)
     {
         BookSide& book = (side == Side::Buy) ? m_bids : m_asks;

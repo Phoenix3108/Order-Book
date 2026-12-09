@@ -60,5 +60,42 @@ int main()
     check(r.empty(), "#12 doesn't cross, no trades");
     check(m.volumeAt(Side::Buy, 4990) == 70, "#12 rests at 49.90");
     m.print();
+
+    // ---- market order tests (fresh book = README starting book) ----
+    OrderBook mk;
+    mk.addLimit(7, Side::Sell, 5050, 200);
+    mk.addLimit(3, Side::Sell, 5025, 50);
+    mk.addLimit(9, Side::Sell, 5025, 30);
+    mk.addLimit(1, Side::Buy, 5000, 100);
+    mk.addLimit(4, Side::Buy, 5000, 50);
+    mk.addLimit(2, Side::Buy, 4975, 300);
+
+    // #20 MARKET BUY 300: takes all 280 shares of asks, last 20 dropped
+    std::vector<Trade> mb = mk.addMarket(20, Side::Buy, 300);
+    check(mb.size() == 3, "#20 makes 3 trades");
+    check(mb[0].restingId == 3 && mb[0].qty == 50 && mb[0].price == 5025, "50 @ 50.25 with #3");
+    check(mb[1].restingId == 9 && mb[1].qty == 30 && mb[1].price == 5025, "30 @ 50.25 with #9");
+    check(mb[2].restingId == 7 && mb[2].qty == 200 && mb[2].price == 5050, "200 @ 50.50 with #7");
+    int filled = 0;
+    for (const Trade& tr : mb)
+        filled += tr.qty;
+    check(filled == 280, "#20 filled 280 of 300");
+    check(!mk.hasAsk(), "asks are now empty");
+    check(!mk.cancel(20), "#20 never rested (leftover 20 dropped)");
+    check(mk.bestBid() == 5000 && mk.volumeAt(Side::Buy, 5000) == 150, "bids untouched");
+
+    // #21 MARKET BUY 10 into an empty ask side: nothing happens
+    std::vector<Trade> mb2 = mk.addMarket(21, Side::Buy, 10);
+    check(mb2.empty(), "#21 no asks, no trades");
+    check(!mk.cancel(21), "#21 never rested");
+
+    // #22 MARKET SELL 120: highest bid first
+    std::vector<Trade> ms = mk.addMarket(22, Side::Sell, 120);
+    check(ms.size() == 2, "#22 makes 2 trades");
+    check(ms[0].restingId == 1 && ms[0].qty == 100 && ms[0].price == 5000, "100 @ 50.00 with #1");
+    check(ms[1].restingId == 4 && ms[1].qty == 20 && ms[1].price == 5000, "20 @ 50.00 with #4");
+    check(mk.volumeAt(Side::Buy, 5000) == 30, "#4 keeps 30");
+    check(mk.volumeAt(Side::Buy, 4975) == 300, "49.75 untouched");
+    mk.print();
     return 0;
 }

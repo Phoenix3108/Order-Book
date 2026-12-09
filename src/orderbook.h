@@ -31,7 +31,6 @@ struct OrderLocation {                   // what the id map remembers
 
 class OrderBook {
 public:
-    std::vector<Trade> addLimit(int id, Side side, int price, int qty);
     bool cancel(int id);                                    // false if id not found
     bool hasBid() const;
     bool hasAsk() const;
@@ -39,9 +38,12 @@ public:
     int bestAsk() const;                                    // only call if hasAsk()
     int volumeAt(Side side, int price) const;              // total qty at one level
     void print() const;
+    std::vector<Trade> addLimit(int id, Side side, int price, int qty);
+    std::vector<Trade> addMarket(int id, Side side, int qty);
 
 private:
     BookSide m_bids;
     BookSide m_asks;
     std::unordered_map<int, OrderLocation> m_index;
+    std::vector<Trade> match(int id, Side side, int price, int& qty);
 };

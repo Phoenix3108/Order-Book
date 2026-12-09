@@ -1,4 +1,3 @@
-# Order Book - a low-latency limit order book in C++
 # Order Book: a limit order book and matching engine in C++
 
 ## What it does
