@@ -42,10 +42,12 @@ public:
     std::vector<Trade> addMarket(int id, Side side, int qty);
     bool reduce(int id, int byQty);
     std::vector<Trade> changePrice(int id, int newPrice);
+    bool checkInvariants() const;            // true if the book is healthy
 
 private:
     BookSide m_bids;
     BookSide m_asks;
     std::unordered_map<int, OrderLocation> m_index;
     std::vector<Trade> match(int id, Side side, int price, int& qty);
+    bool checkSide(const BookSide& book, Side side, int& count) const;
 };

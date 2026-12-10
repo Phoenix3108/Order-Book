@@ -296,5 +296,10 @@ int main()
     check(empty.addMarket(2, Side::Buy, 100).empty(), "empty book: market buy -> no trades");
     check(empty.addMarket(3, Side::Sell, 100).empty(), "empty book: market sell -> no trades");
     check(!empty.hasBid() && !empty.hasAsk(), "empty book still empty");
+
+    check(m.checkInvariants() && mk.checkInvariants() && rd.checkInvariants()
+        && pa.checkInvariants() && pb.checkInvariants() && dup.checkInvariants()
+        && bad.checkInvariants() && s1.checkInvariants() && s2.checkInvariants(),
+        "invariants hold on all test books");
     return 0;
 }

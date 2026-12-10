@@ -164,3 +164,42 @@ void OrderBook::print() const
         std::cout << "\n";
     }
 }
+
+bool OrderBook::checkSide(const BookSide& book, Side side, int& count) const
+{
+    for (BookSide::const_iterator lv = book.begin(); lv != book.end(); ++lv)
+    {
+        if (lv->second.empty())                           // rule 2: no empty levels
+            return false;
+        for (const Order& o : lv->second)
+        {
+            if (o.qty <= 0)                               // rule 3: qty > 0
+                return false;
+            if (o.price != lv->first || o.side != side)   // rule 4: right level, right side
+                return false;
+            std::unordered_map<int, OrderLocation>::const_iterator f = m_index.find(o.id);
+            if (f == m_index.end())                       // rule 6: order is in the index...
+                return false;
+            if (&(*f->second.it) != &o)                   // ...and the index points at THIS order
+                return false;
+            if (f->second.side != side || f->second.price != lv->first)
+                return false;
+            ++count;
+        }
+    }
+    return true;
+}
+
+bool OrderBook::checkInvariants() const
+{
+    if (hasBid() && hasAsk() && bestBid() >= bestAsk())   // rule 1: never crossed
+        return false;
+    int count = 0;
+    if (!checkSide(m_bids, Side::Buy, count))
+        return false;
+    if (!checkSide(m_asks, Side::Sell, count))
+        return false;
+    if (count != (int)m_index.size())                     // rule 5: no extra index entries
+        return false;
+    return true;
+}
