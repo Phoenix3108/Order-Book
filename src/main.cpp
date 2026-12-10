@@ -223,5 +223,78 @@ int main()
     check(bad.volumeAt(Side::Buy, 5000) == 100, "#1 still resting at 50.00 after bad changePrice");
     check(bad.changePrice(1, -50).empty() && bad.volumeAt(Side::Buy, 5000) == 100, "changePrice to -50: #1 still there");
     check(bad.cancel(1), "#1 can still be cancelled");
+
+        // ---- edge cases: exact boundaries (fresh README book each) ----
+    OrderBook b1;
+    b1.addLimit(7, Side::Sell, 5050, 200);
+    b1.addLimit(3, Side::Sell, 5025, 50);
+    b1.addLimit(9, Side::Sell, 5025, 30);
+    b1.addLimit(1, Side::Buy, 5000, 100);
+    b1.addLimit(4, Side::Buy, 5000, 50);
+    b1.addLimit(2, Side::Buy, 4975, 300);
+    std::vector<Trade> e1 = b1.addLimit(40, Side::Buy, 5025, 50);     // exactly #3's size
+    check(e1.size() == 1 && e1[0].restingId == 3 && e1[0].qty == 50, "#40: one trade, 50 with #3");
+    check(!b1.cancel(3), "#3 gone (filled exactly)");
+    check(b1.volumeAt(Side::Sell, 5025) == 30, "#9 untouched");
+    check(!b1.cancel(40), "#40 filled exactly, never rested");
+
+    OrderBook b2;
+    b2.addLimit(7, Side::Sell, 5050, 200);
+    b2.addLimit(3, Side::Sell, 5025, 50);
+    b2.addLimit(9, Side::Sell, 5025, 30);
+    b2.addLimit(1, Side::Buy, 5000, 100);
+    std::vector<Trade> e2 = b2.addLimit(41, Side::Buy, 5025, 80);     // exactly the whole 50.25 level
+    check(e2.size() == 2, "#41: two trades");
+    check(b2.volumeAt(Side::Sell, 5025) == 0 && b2.bestAsk() == 5050, "50.25 level erased, best ask 50.50");
+    check(b2.volumeAt(Side::Sell, 5050) == 200, "50.50 untouched");
+    check(!b2.cancel(41), "#41 never rested");
+
+    OrderBook b3;
+    b3.addLimit(3, Side::Sell, 5025, 50);
+    b3.addLimit(1, Side::Buy, 5000, 100);
+    std::vector<Trade> e3 = b3.addLimit(42, Side::Buy, 5024, 70);     // one tick below best ask
+    check(e3.empty(), "#42 one tick below best ask: no trade");
+    check(b3.bestBid() == 5024 && b3.volumeAt(Side::Buy, 5024) == 70, "#42 rests, new best bid 50.24");
+    check(b3.bestAsk() - b3.bestBid() == 1, "spread is 1 tick");
+
+    OrderBook b4;
+    b4.addLimit(7, Side::Sell, 5050, 200);
+    b4.addLimit(3, Side::Sell, 5025, 50);
+    b4.addLimit(9, Side::Sell, 5025, 30);
+    std::vector<Trade> e4 = b4.addLimit(43, Side::Buy, 5050, 280);    // exactly every share for sale
+    check(e4.size() == 3, "#43: three trades");
+    check(!b4.hasAsk(), "ask side empty");
+    check(!b4.hasBid() && !b4.cancel(43), "#43 filled exactly, nothing rests");
+
+        // ---- edge cases: sequences and the empty book ----
+    OrderBook s1;
+    s1.addLimit(7, Side::Sell, 5050, 200);
+    s1.addLimit(3, Side::Sell, 5025, 50);
+    s1.addLimit(9, Side::Sell, 5025, 30);
+    s1.addLimit(50, Side::Buy, 5025, 20);                               // #3 partly filled: 30 left
+    check(s1.volumeAt(Side::Sell, 5025) == 60, "#3 has 30 left, #9 30");
+    check(s1.reduce(3, 30), "reduce #3 by its remaining 30");
+    check(!s1.cancel(3), "#3 removed (reduce by all = cancel)");
+    std::vector<Trade> s1t = s1.addLimit(52, Side::Buy, 5025, 10);
+    check(s1t.size() == 1 && s1t[0].restingId == 9, "#9 now at the front of 50.25");
+
+    OrderBook s2;
+    s2.addLimit(7, Side::Sell, 5050, 200);
+    s2.addLimit(3, Side::Sell, 5025, 50);
+    s2.addLimit(9, Side::Sell, 5025, 30);
+    s2.addLimit(51, Side::Buy, 5025, 20);                               // #3 partly filled: 30 left
+    check(s2.changePrice(3, 5050).empty(), "#3 moves to 50.50, no trade");
+    check(s2.volumeAt(Side::Sell, 5050) == 230, "#3 took its remaining 30, not 50");
+    std::vector<Trade> s2t = s2.addLimit(53, Side::Buy, 5050, 260);    // #9 30, then #7 200, then #3 30
+    check(s2t.size() == 3 && s2t[0].restingId == 9, "#53: three trades, #9 first");
+    check(s2t.size() == 3 && s2t[1].restingId == 7 && s2t[2].restingId == 3, "#7 before #3 at 50.50 (#3 lost its place)");
+
+    OrderBook empty;
+    check(!empty.cancel(1), "empty book: cancel -> false");
+    check(!empty.reduce(1, 10), "empty book: reduce -> false");
+    check(empty.changePrice(1, 5000).empty(), "empty book: changePrice -> no trades");
+    check(empty.addMarket(2, Side::Buy, 100).empty(), "empty book: market buy -> no trades");
+    check(empty.addMarket(3, Side::Sell, 100).empty(), "empty book: market sell -> no trades");
+    check(!empty.hasBid() && !empty.hasAsk(), "empty book still empty");
     return 0;
 }
