@@ -42,11 +42,19 @@ std::vector<Trade> OrderBook::match(int id, Side side, int price, int& qty)
 }
 std::vector<Trade> OrderBook::addMarket(int id, Side side, int qty)
 {
+    if (qty <= 0)                 // nonsense order: reject
+        return {};
+    if (m_index.find(id) != m_index.end())     // id already resting: reject
+        return {};
     int price=(side==Side::Buy)?INT_MAX:INT_MIN;
     return match(id,side,price,qty);
 }
 std::vector<Trade> OrderBook::addLimit(int id, Side side, int price, int qty)
 {
+    if (price <= 0 || qty <= 0)                 // nonsense order: reject
+        return {};
+    if (m_index.find(id) != m_index.end())     // id already resting: reject
+        return {};
     std::vector<Trade> trades {match(id,side,price,qty)};
     if(qty>0)
     {
@@ -94,6 +102,7 @@ bool OrderBook::reduce(int id, int byQty)
 
 std::vector<Trade> OrderBook::changePrice(int id, int newPrice)
 {
+    if (newPrice <= 0) return {};      // bad request: leave the order untouched
     std::vector<Trade> trades {};
     std::unordered_map<int, OrderLocation>::iterator found = m_index.find(id);
     if(found == m_index.end()) return trades;

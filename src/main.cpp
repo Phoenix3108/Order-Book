@@ -172,5 +172,56 @@ int main()
     check(pb.changePrice(4, 5000).empty(), "same price: no trades");
     check(pb.volumeAt(Side::Buy, 5000) == 50 && pb.cancel(4), "#4 still there after same-price change");
     pb.print();
+
+    // ---- edge cases: duplicate ids ----
+    OrderBook dup;
+    dup.addLimit(1, Side::Buy, 5000, 100);
+    std::vector<Trade> d1 = dup.addLimit(1, Side::Buy, 4975, 50);       // same id, same side
+    check(d1.empty(), "dup id (same side) rejected");
+    check(dup.volumeAt(Side::Buy, 4975) == 0, "dup id did not rest at 49.75");
+    check(dup.volumeAt(Side::Buy, 5000) == 100, "original #1 untouched");
+
+    std::vector<Trade> d2 = dup.addLimit(1, Side::Sell, 5000, 30);      // same id, other side, would cross
+    check(d2.empty(), "dup id (other side) rejected, no self-trade");
+    check(dup.volumeAt(Side::Buy, 5000) == 100, "#1 still 100");
+
+    std::vector<Trade> d3 = dup.addMarket(1, Side::Sell, 30);           // market with a resting id
+    check(d3.empty(), "dup id market order rejected");
+    check(dup.volumeAt(Side::Buy, 5000) == 100, "#1 still 100 after market dup");
+
+    check(dup.cancel(1), "cancel #1 works");
+    check(!dup.hasBid(), "book empty: no orphan order left behind");
+
+    std::vector<Trade> d4 = dup.changePrice(1, 4900);                    // gone, nothing to change
+    check(d4.empty() && !dup.hasBid(), "changePrice on cancelled id does nothing");
+    dup.addLimit(5, Side::Buy, 5000, 10);
+    dup.changePrice(5, 4990);                                            // cancel + re-add with SAME id must still work
+    check(dup.volumeAt(Side::Buy, 4990) == 10, "changePrice still works (re-add after cancel)");
+
+        // ---- edge cases: bad prices and quantities ----
+    OrderBook bad;
+    bad.addLimit(1, Side::Buy, 5000, 100);
+    bad.addLimit(2, Side::Sell, 5050, 100);
+
+    check(bad.addLimit(10, Side::Sell, -100, 50).empty(), "sell @ -100 rejected");
+    check(bad.volumeAt(Side::Buy, 5000) == 100, "bids not swept by bad sell");
+    check(bad.bestAsk() == 5050, "no ask resting at -100");
+    check(!bad.cancel(10), "#10 not in book");
+
+    check(bad.addLimit(11, Side::Sell, 0, 50).empty(), "sell @ 0 rejected");
+    check(bad.volumeAt(Side::Buy, 5000) == 100 && bad.bestAsk() == 5050, "price 0 changed nothing");
+    check(bad.addLimit(12, Side::Buy, -100, 50).empty() && !bad.cancel(12), "buy @ -100 rejected");
+
+    check(bad.addLimit(13, Side::Buy, 5050, 0).empty() && !bad.cancel(13), "qty 0 rejected");
+    check(bad.addLimit(14, Side::Buy, 5050, -10).empty() && !bad.cancel(14), "negative qty rejected");
+    check(bad.addMarket(15, Side::Buy, 0).empty(), "market qty 0 rejected");
+    check(bad.volumeAt(Side::Sell, 5050) == 100, "asks untouched by bad orders");
+
+    // a rejected price change must leave the order exactly as it was
+    std::vector<Trade> bp = bad.changePrice(1, 0);
+    check(bp.empty(), "changePrice to 0 rejected");
+    check(bad.volumeAt(Side::Buy, 5000) == 100, "#1 still resting at 50.00 after bad changePrice");
+    check(bad.changePrice(1, -50).empty() && bad.volumeAt(Side::Buy, 5000) == 100, "changePrice to -50: #1 still there");
+    check(bad.cancel(1), "#1 can still be cancelled");
     return 0;
 }
