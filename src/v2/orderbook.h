@@ -1,5 +1,4 @@
 #pragma once
-#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -26,10 +25,10 @@ struct Level {       // one price level's queue: just the two ends
     int tail {-1};   // slot of the last order (newest)
 };
 
-using BookSide = std::map<int, Level>;   // price -> queue, sorted by price
-
 class OrderBook {
 public:
+    static const int MAX_PRICE = 100000;     // highest allowed price in ticks (Rs 1000.00)
+    OrderBook();
     bool cancel(int id);                                    // false if id not found
     bool hasBid() const;
     bool hasAsk() const;
@@ -44,8 +43,12 @@ public:
     bool checkInvariants() const;            // true if the book is healthy
 
 private:
-    BookSide m_bids;
-    BookSide m_asks;
+    std::vector<Level> m_bidLevels;          // m_bidLevels[price] = the queue at that price
+    std::vector<Level> m_askLevels;
+    int m_bestBid {0};                       // 0 = no bids
+    int m_bestAsk {0};                       // 0 = no asks
+    int m_lowPrice {MAX_PRICE + 1};          // lowest price ever rested (for print/checks)
+    int m_highPrice {0};                     // highest price ever rested
     std::vector<Order> m_pool;               // every order lives here; a "slot" is an index into it
     std::vector<int> m_free;                 // slots that are free to reuse
     std::unordered_map<int, int> m_index;    // order id -> slot
@@ -56,5 +59,6 @@ private:
     void pushBack(Level& level, int slot);   // add slot at the tail of the queue
     void unlink(Level& level, int slot);     // take slot out of the queue (any position)
     void match(int id, Side side, int price, int& qty);
-    bool checkSide(const BookSide& book, Side side, int& count) const;
+    void levelEmptied(Side side, int price);  // fix best bid/ask after a level becomes empty
+    bool checkSide(Side side, int& count) const;
 };

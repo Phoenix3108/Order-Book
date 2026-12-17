@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <climits>
 
+OrderBook::OrderBook()
+    : m_bidLevels(MAX_PRICE + 1), m_askLevels(MAX_PRICE + 1)
+{
+}
+
 int OrderBook::allocSlot()
 {
     if (!m_free.empty())
@@ -69,7 +74,7 @@ void OrderBook::match(int id, Side side, int price, int& qty)
     {
         while (qty > 0 && hasAsk() && bestAsk() <= price)
         {
-            Level& lv = m_asks.begin()->second;
+            Level& lv = m_askLevels[m_bestAsk];
             Order& resting = m_pool[lv.head];
             int fill = std::min(qty, resting.qty);
             m_trades.push_back({id, resting.id, resting.price, fill});
@@ -83,7 +88,7 @@ void OrderBook::match(int id, Side side, int price, int& qty)
     {
         while (qty > 0 && hasBid() && bestBid() >= price)
         {
-            Level& lv = m_bids.rbegin()->second;
+            Level& lv = m_bidLevels[m_bestBid];
             Order& resting = m_pool[lv.head];
             int fill = std::min(qty, resting.qty);
             m_trades.push_back({id, resting.id, resting.price, fill});
@@ -110,7 +115,7 @@ const std::vector<Trade>& OrderBook::addMarket(int id, Side side, int qty)
 const std::vector<Trade>& OrderBook::addLimit(int id, Side side, int price, int qty)
 {
     m_trades.clear();
-    if (price <= 0 || qty <= 0)
+    if (price <= 0 || price > MAX_PRICE || qty <= 0)
         return m_trades;
     if (m_index.find(id) != m_index.end())
         return m_trades;
@@ -119,8 +124,20 @@ const std::vector<Trade>& OrderBook::addLimit(int id, Side side, int price, int 
     {
         int slot = allocSlot();
         m_pool[slot] = Order { id, side, price, qty, -1, -1 };
-        BookSide& book = (side == Side::Buy) ? m_bids : m_asks;
-        pushBack(book[price], slot);       // book[price] creates the level if needed
+        if (side == Side::Buy)
+        {
+            pushBack(m_bidLevels[price], slot);
+            if(m_bestBid < price)
+                m_bestBid = price;
+        }
+        else
+        {
+            pushBack(m_askLevels[price], slot);
+            if(m_bestAsk == 0 || m_bestAsk > price)
+                m_bestAsk = price;
+        }
+        if (price < m_lowPrice) m_lowPrice = price;
+        if (price > m_highPrice) m_highPrice = price;
         m_index[id] = slot;
     }
     return m_trades;
@@ -135,11 +152,10 @@ bool OrderBook::cancel(int id)
     m_index.erase(found);
 
     Order& o = m_pool[slot];
-    BookSide& book = (o.side == Side::Buy) ? m_bids : m_asks;
-    BookSide::iterator lv = book.find(o.price);
-    unlink(lv->second, slot);
-    if (lv->second.head == -1)
-        book.erase(lv);                    // a level exists only while it has orders
+    Level& level = (o.side == Side::Buy) ? m_bidLevels[o.price] : m_askLevels[o.price];
+    unlink(level, slot);
+    if (level.head == -1)
+        levelEmptied(o.side, o.price);
     freeSlot(slot);
     return true;
 }
@@ -159,7 +175,7 @@ bool OrderBook::reduce(int id, int byQty)
 const std::vector<Trade>& OrderBook::changePrice(int id, int newPrice)
 {
     m_trades.clear();
-    if (newPrice <= 0) return m_trades;
+    if (newPrice <= 0 || newPrice > MAX_PRICE) return m_trades;
     std::unordered_map<int, int>::iterator found = m_index.find(id);
     if (found == m_index.end()) return m_trades;
     Order& o = m_pool[found->second];
@@ -170,31 +186,50 @@ const std::vector<Trade>& OrderBook::changePrice(int id, int newPrice)
     return addLimit(id, side, newPrice, qty);
 }
 
-bool OrderBook::hasBid() const { return !m_bids.empty(); }
-bool OrderBook::hasAsk() const { return !m_asks.empty(); }
-
-int OrderBook::bestBid() const
+void OrderBook::levelEmptied(Side side, int price)
 {
-    if (hasBid())
-        return m_bids.rbegin()->first;
-    return 0;
+    int best = (side == Side::Buy)? m_bestBid : m_bestAsk;
+    if(price != best)return;
+    if(side == Side::Buy)
+    {
+        for(int i = best-1; i >= 1; --i)
+        {
+            if(m_bidLevels[i].head != -1)
+            {
+                m_bestBid = i;
+                return;
+            }
+        }
+        m_bestBid = 0;
+        return;
+    }
+    else
+    {
+        for(int i = best+1; i <= MAX_PRICE; ++i)
+        {
+            if(m_askLevels[i].head != -1)
+            {
+                m_bestAsk = i;
+                return;
+            }
+        }
+        m_bestAsk = 0;
+        return;
+    }
 }
 
-int OrderBook::bestAsk() const
-{
-    if (hasAsk())
-        return m_asks.begin()->first;
-    return 0;
-}
+bool OrderBook::hasBid() const { return m_bestBid != 0; }
+bool OrderBook::hasAsk() const { return m_bestAsk != 0; }
+int OrderBook::bestBid() const { return m_bestBid; }
+int OrderBook::bestAsk() const { return m_bestAsk; }
 
 int OrderBook::volumeAt(Side side, int price) const
 {
-    const BookSide& book = (side == Side::Buy) ? m_bids : m_asks;
-    BookSide::const_iterator lv = book.find(price);
-    if (lv == book.end())
+    if (price <= 0 || price > MAX_PRICE)
         return 0;
+    const Level& level = (side == Side::Buy) ? m_bidLevels[price] : m_askLevels[price];
     int sum = 0;
-    for (int s = lv->second.head; s != -1; s = m_pool[s].next)   // walk the queue by slot
+    for (int s = level.head; s != -1; s = m_pool[s].next)   // walk the queue by slot
         sum += m_pool[s].qty;
     return sum;
 }
@@ -202,51 +237,66 @@ int OrderBook::volumeAt(Side side, int price) const
 void OrderBook::print() const
 {
     std::cout << "---- SELL (asks), highest first ----\n";
-    for (BookSide::const_reverse_iterator lv = m_asks.rbegin(); lv != m_asks.rend(); ++lv)
+    for (int p = m_highPrice; p >= m_lowPrice; --p)
     {
-        std::cout << lv->first << " :";
-        for (int s = lv->second.head; s != -1; s = m_pool[s].next)
+        if (m_askLevels[p].head == -1)
+            continue;
+        std::cout << p << " :";
+        for (int s = m_askLevels[p].head; s != -1; s = m_pool[s].next)
             std::cout << " #" << m_pool[s].id << "(" << m_pool[s].qty << ")";
         std::cout << "\n";
     }
     std::cout << "---- BUY (bids), highest first ----\n";
-    for (BookSide::const_reverse_iterator lv = m_bids.rbegin(); lv != m_bids.rend(); ++lv)
+    for (int p = m_highPrice; p >= m_lowPrice; --p)
     {
-        std::cout << lv->first << " :";
-        for (int s = lv->second.head; s != -1; s = m_pool[s].next)
+        if (m_bidLevels[p].head == -1)
+            continue;
+        std::cout << p << " :";
+        for (int s = m_bidLevels[p].head; s != -1; s = m_pool[s].next)
             std::cout << " #" << m_pool[s].id << "(" << m_pool[s].qty << ")";
         std::cout << "\n";
     }
 }
 
-bool OrderBook::checkSide(const BookSide& book, Side side, int& count) const
+bool OrderBook::checkSide(Side side, int& count) const
 {
-    for (BookSide::const_iterator lv = book.begin(); lv != book.end(); ++lv)
+    const std::vector<Level>& levels = (side == Side::Buy) ? m_bidLevels : m_askLevels;
+    int best = 0;                                            // best price found by walking
+    for (int p = m_lowPrice; p <= m_highPrice; ++p)
     {
-        const Level& level = lv->second;
-        if (level.head == -1 || level.tail == -1)           // rule 2: no empty levels
-            return false;
+        const Level& level = levels[p];
+        if (level.head == -1)
+        {
+            if (level.tail != -1)                            // empty level must be fully empty
+                return false;
+            continue;
+        }
+        if (side == Side::Buy || best == 0)
+            best = p;                                        // bids: highest p; asks: lowest p
         if (m_pool[level.head].prev != -1 || m_pool[level.tail].next != -1)
-            return false;                                    // links: ends really are the ends
+            return false;
         int prev = -1;
         for (int s = level.head; s != -1; s = m_pool[s].next)
         {
             const Order& o = m_pool[s];
-            if (o.prev != prev)                              // links: backward link matches
+            if (o.prev != prev)
                 return false;
             if (o.qty <= 0)                                  // rule 3
                 return false;
-            if (o.price != lv->first || o.side != side)      // rule 4
+            if (o.price != p || o.side != side)              // rule 4
                 return false;
             std::unordered_map<int, int>::const_iterator f = m_index.find(o.id);
-            if (f == m_index.end() || f->second != s)        // rule 6: index points at THIS slot
+            if (f == m_index.end() || f->second != s)        // rule 6
                 return false;
             ++count;
             prev = s;
         }
-        if (prev != level.tail)                              // links: walking ends at the tail
+        if (prev != level.tail)
             return false;
     }
+    int stored = (side == Side::Buy) ? m_bestBid : m_bestAsk;
+    if (stored != best)                                      // best bid/ask must match the levels
+        return false;
     return true;
 }
 
@@ -255,9 +305,9 @@ bool OrderBook::checkInvariants() const
     if (hasBid() && hasAsk() && bestBid() >= bestAsk())   // rule 1: never crossed
         return false;
     int count = 0;
-    if (!checkSide(m_bids, Side::Buy, count))
+    if (!checkSide(Side::Buy, count))
         return false;
-    if (!checkSide(m_asks, Side::Sell, count))
+    if (!checkSide(Side::Sell, count))
         return false;
     if (count != (int)m_index.size())                     // rule 5
         return false;

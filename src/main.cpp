@@ -305,5 +305,23 @@ int main()
         && pa.checkInvariants() && pb.checkInvariants() && dup.checkInvariants()
         && bad.checkInvariants() && s1.checkInvariants() && s2.checkInvariants(),
         "invariants hold on all test books");
+
+    #ifdef USE_V2
+    // ---- price range (v2 step C: flat price array, prices 1..MAX_PRICE) ----
+    OrderBook pr;
+    check(pr.addLimit(1, Side::Buy, 100001, 10).empty() && !pr.hasBid() && !pr.cancel(1), "price above MAX_PRICE rejected");
+    check(pr.volumeAt(Side::Buy, 100001) == 0 && pr.volumeAt(Side::Sell, 250000) == 0, "volumeAt above MAX_PRICE is 0");
+    pr.addLimit(2, Side::Sell, 100000, 5);                      // exactly MAX_PRICE is allowed
+    pr.addLimit(3, Side::Sell, 99999, 5);
+    check(pr.hasAsk() && pr.bestAsk() == 99999, "first ask sets best ask (no asks before)");
+    check(pr.cancel(3) && pr.bestAsk() == 100000, "best ask found at MAX_PRICE after the best level empties");
+    check(pr.changePrice(2, 100001).empty() && pr.volumeAt(Side::Sell, 100000) == 5, "changePrice above MAX_PRICE rejected, order untouched");
+    pr.addLimit(4, Side::Buy, 1, 7);                             // lowest possible price
+    pr.addLimit(5, Side::Buy, 50, 7);
+    check(pr.cancel(5) && pr.bestBid() == 1, "best bid found at price 1 after a far scan");
+    check(pr.cancel(4) && !pr.hasBid(), "last bid gone: no bids");
+    check(pr.cancel(2) && !pr.hasAsk(), "last ask gone: no asks");
+    check(pr.checkInvariants(), "invariants hold on the price-range book");
+#endif
     return 0;
 }
