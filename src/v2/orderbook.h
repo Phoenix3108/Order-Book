@@ -52,6 +52,7 @@ private:
     std::vector<Order> m_pool;               // every order lives here; a "slot" is an index into it
     std::vector<int> m_free;                 // slots that are free to reuse
     std::vector<int> m_idToSlot;             // m_idToSlot[id] = slot of that order, -1 = not in the book
+    int m_highId {-1};
     int m_liveOrders {0};                    // number of resting orders
     std::vector<Trade> m_trades;
 

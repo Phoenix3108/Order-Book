@@ -6,6 +6,7 @@
 OrderBook::OrderBook()
     : m_bidLevels(MAX_PRICE + 1), m_askLevels(MAX_PRICE + 1)
 {
+    m_idToSlot.resize(MAX_ID, -1);
 }
 
 int OrderBook::slotOf(int id) const
@@ -148,6 +149,7 @@ const std::vector<Trade>& OrderBook::addLimit(int id, Side side, int price, int 
         if (id >= (int)m_idToSlot.size())
             m_idToSlot.resize(id + 1, -1);  // grows only when a bigger id shows up
         m_idToSlot[id] = slot;
+        if(m_highId < id) m_highId = id;
         ++m_liveOrders;
     }
     return m_trades;
@@ -321,7 +323,7 @@ bool OrderBook::checkInvariants() const
     if (count != m_liveOrders)                            // rule 5
         return false;
     int mapped = 0;
-    for (int i = 0; i < (int)m_idToSlot.size(); ++i)
+    for (int i = 0; i <= m_highId; ++i)
         if (m_idToSlot[i] != -1)
             ++mapped;
     if (mapped != m_liveOrders)                           // no stale id -> slot entries
