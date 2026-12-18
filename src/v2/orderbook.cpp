@@ -8,6 +8,13 @@ OrderBook::OrderBook()
 {
 }
 
+int OrderBook::slotOf(int id) const
+{
+    if (id < 0 || id >= (int)m_idToSlot.size())
+        return -1;                         // never seen: not in the book
+    return m_idToSlot[id];
+}
+
 int OrderBook::allocSlot()
 {
     if (!m_free.empty())
@@ -105,7 +112,7 @@ const std::vector<Trade>& OrderBook::addMarket(int id, Side side, int qty)
     m_trades.clear();
     if (qty <= 0)
         return m_trades;
-    if (m_index.find(id) != m_index.end())
+    if (id < 0 || id >= MAX_ID || slotOf(id) != -1)
         return m_trades;
     int price = (side == Side::Buy) ? INT_MAX : INT_MIN;
     match(id, side, price, qty);
@@ -117,7 +124,7 @@ const std::vector<Trade>& OrderBook::addLimit(int id, Side side, int price, int 
     m_trades.clear();
     if (price <= 0 || price > MAX_PRICE || qty <= 0)
         return m_trades;
-    if (m_index.find(id) != m_index.end())
+    if (id < 0 || id >= MAX_ID || slotOf(id) != -1)
         return m_trades;
     match(id, side, price, qty);
     if (qty > 0)
@@ -138,18 +145,21 @@ const std::vector<Trade>& OrderBook::addLimit(int id, Side side, int price, int 
         }
         if (price < m_lowPrice) m_lowPrice = price;
         if (price > m_highPrice) m_highPrice = price;
-        m_index[id] = slot;
+        if (id >= (int)m_idToSlot.size())
+            m_idToSlot.resize(id + 1, -1);  // grows only when a bigger id shows up
+        m_idToSlot[id] = slot;
+        ++m_liveOrders;
     }
     return m_trades;
 }
 
 bool OrderBook::cancel(int id)
 {
-    std::unordered_map<int, int>::iterator found = m_index.find(id);
-    if (found == m_index.end())
+    int slot = slotOf(id);
+    if (slot == -1)
         return false;
-    int slot = found->second;
-    m_index.erase(found);
+    m_idToSlot[id] = -1;
+    --m_liveOrders;
 
     Order& o = m_pool[slot];
     Level& level = (o.side == Side::Buy) ? m_bidLevels[o.price] : m_askLevels[o.price];
@@ -163,9 +173,9 @@ bool OrderBook::cancel(int id)
 bool OrderBook::reduce(int id, int byQty)
 {
     if (byQty <= 0) return false;
-    std::unordered_map<int, int>::iterator found = m_index.find(id);
-    if (found == m_index.end()) return false;
-    Order& o = m_pool[found->second];
+    int slot = slotOf(id);
+    if (slot == -1) return false;
+    Order& o = m_pool[slot];
     if (o.qty <= byQty)
         return cancel(id);
     o.qty -= byQty;                        // same slot, same place in the queue
@@ -176,9 +186,9 @@ const std::vector<Trade>& OrderBook::changePrice(int id, int newPrice)
 {
     m_trades.clear();
     if (newPrice <= 0 || newPrice > MAX_PRICE) return m_trades;
-    std::unordered_map<int, int>::iterator found = m_index.find(id);
-    if (found == m_index.end()) return m_trades;
-    Order& o = m_pool[found->second];
+    int slot = slotOf(id);
+    if (slot == -1) return m_trades;
+    Order& o = m_pool[slot];
     if (newPrice == o.price) return m_trades;
     Side side = o.side;
     int qty = o.qty;
@@ -285,8 +295,7 @@ bool OrderBook::checkSide(Side side, int& count) const
                 return false;
             if (o.price != p || o.side != side)              // rule 4
                 return false;
-            std::unordered_map<int, int>::const_iterator f = m_index.find(o.id);
-            if (f == m_index.end() || f->second != s)        // rule 6
+            if (slotOf(o.id) != s)                           // rule 6: id -> this slot
                 return false;
             ++count;
             prev = s;
@@ -309,7 +318,13 @@ bool OrderBook::checkInvariants() const
         return false;
     if (!checkSide(Side::Sell, count))
         return false;
-    if (count != (int)m_index.size())                     // rule 5
+    if (count != m_liveOrders)                            // rule 5
+        return false;
+    int mapped = 0;
+    for (int i = 0; i < (int)m_idToSlot.size(); ++i)
+        if (m_idToSlot[i] != -1)
+            ++mapped;
+    if (mapped != m_liveOrders)                           // no stale id -> slot entries
         return false;
     if (count + (int)m_free.size() != (int)m_pool.size()) // every slot is either in use or free
         return false;

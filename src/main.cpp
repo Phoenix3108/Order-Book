@@ -306,7 +306,7 @@ int main()
         && bad.checkInvariants() && s1.checkInvariants() && s2.checkInvariants(),
         "invariants hold on all test books");
 
-    #ifdef USE_V2
+#ifdef USE_V2
     // ---- price range (v2 step C: flat price array, prices 1..MAX_PRICE) ----
     OrderBook pr;
     check(pr.addLimit(1, Side::Buy, 100001, 10).empty() && !pr.hasBid() && !pr.cancel(1), "price above MAX_PRICE rejected");
@@ -322,6 +322,22 @@ int main()
     check(pr.cancel(4) && !pr.hasBid(), "last bid gone: no bids");
     check(pr.cancel(2) && !pr.hasAsk(), "last ask gone: no asks");
     check(pr.checkInvariants(), "invariants hold on the price-range book");
+#endif
+#ifdef USE_V2
+    // ---- order ids (v2 step D: id -> slot vector, ids 0 .. MAX_ID - 1) ----
+    OrderBook ib;
+    check(ib.addLimit(-5, Side::Buy, 5000, 10).empty() && !ib.hasBid(), "negative id rejected");
+    check(ib.addLimit(OrderBook::MAX_ID, Side::Buy, 5000, 10).empty() && !ib.hasBid(), "id == MAX_ID rejected");
+    check(ib.addMarket(-1, Side::Buy, 10).empty(), "negative id market order rejected");
+    check(!ib.cancel(-5) && !ib.cancel(OrderBook::MAX_ID) && !ib.cancel(2000000000), "cancel of impossible ids: false, no crash");
+    check(!ib.reduce(-1, 5) && ib.changePrice(-1, 5000).empty(), "reduce / changePrice of a negative id: nothing");
+    ib.addLimit(0, Side::Buy, 5000, 10);                                  // id 0 is allowed
+    ib.addLimit(OrderBook::MAX_ID - 1, Side::Buy, 4990, 20);             // largest allowed id
+    check(ib.volumeAt(Side::Buy, 5000) == 10 && ib.volumeAt(Side::Buy, 4990) == 20, "ids 0 and MAX_ID - 1 rest");
+    check(ib.addLimit(0, Side::Sell, 6000, 5).empty() && !ib.hasAsk(), "id 0 duplicate still rejected");
+    check(ib.cancel(OrderBook::MAX_ID - 1) && ib.bestBid() == 5000, "cancel the largest id");
+    check(ib.cancel(0) && !ib.hasBid(), "cancel id 0");
+    check(ib.checkInvariants(), "invariants hold on the id book");
 #endif
     return 0;
 }

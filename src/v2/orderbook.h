@@ -1,5 +1,4 @@
 #pragma once
-#include <unordered_map>
 #include <vector>
 
 struct Trade{
@@ -28,6 +27,7 @@ struct Level {       // one price level's queue: just the two ends
 class OrderBook {
 public:
     static const int MAX_PRICE = 100000;     // highest allowed price in ticks (Rs 1000.00)
+    static const int MAX_ID = 10000000;      // order ids must be 0 .. MAX_ID - 1
     OrderBook();
     bool cancel(int id);                                    // false if id not found
     bool hasBid() const;
@@ -51,7 +51,8 @@ private:
     int m_highPrice {0};                     // highest price ever rested
     std::vector<Order> m_pool;               // every order lives here; a "slot" is an index into it
     std::vector<int> m_free;                 // slots that are free to reuse
-    std::unordered_map<int, int> m_index;    // order id -> slot
+    std::vector<int> m_idToSlot;             // m_idToSlot[id] = slot of that order, -1 = not in the book
+    int m_liveOrders {0};                    // number of resting orders
     std::vector<Trade> m_trades;
 
     int allocSlot();
@@ -59,6 +60,7 @@ private:
     void pushBack(Level& level, int slot);   // add slot at the tail of the queue
     void unlink(Level& level, int slot);     // take slot out of the queue (any position)
     void match(int id, Side side, int price, int& qty);
+    int slotOf(int id) const;                // slot of a resting order, or -1
     void levelEmptied(Side side, int price);  // fix best bid/ask after a level becomes empty
     bool checkSide(Side side, int& count) const;
 };
