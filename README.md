@@ -15,8 +15,16 @@ Each order has 4 fields:
 - **A queue per price level:** the `std::list<Order>` at each price holds the orders at that price in arrival order. New orders `push_back`; matching takes from the `front`.
 - **An id map for cancel:** `std::unordered_map<int, OrderLocation>`, where `OrderLocation` stores the order's side, its price, and a `std::list<Order>::iterator` pointing at it. With these, a cancel jumps straight to the order (no searching through the list) and knows which map and price level to tidy up afterwards.
 
+## Data structures (v2)
+v2 keeps exactly the same rules and the same functions, and replaces every container on the hot path. Each change was a separate step, measured on its own (see Performance):
+- **A. Reused trade list:** the book owns one `std::vector<Trade>` and clears it at the start of each call; functions return `const std::vector<Trade>&`. `clear()` keeps the capacity, so after the first big burst no call allocates. Catch: the next call overwrites the list, so a caller who wants to keep the trades must copy them.
+- **B. Order pool + index-linked queues:** all orders live in one `std::vector<Order>` (the pool); a "slot" is an index into it. Each order stores `prev` / `next` slot numbers, and each price level is just `{head, tail}`. Removed orders' slots go on a free list and are reused, so resting an order never allocates. Indices (not pointers) stay valid when the pool grows. Queue order comes from the links, not from slot numbers, so a reused low slot still joins the back of its queue.
+- **C. Flat price arrays:** `m_bidLevels[price]` / `m_askLevels[price]` are plain arrays of levels for every price from 1 to `MAX_PRICE` (100,000 ticks), so finding a level is one array access (no tree walk, no allocation). The book tracks the best bid and best ask itself; when the best level empties it scans to the next non-empty price (usually a few steps, since orders cluster near the best price; worst case the whole array).
+- **D. id → slot vector:** `m_idToSlot[id]` gives an order's slot directly (`-1` = not in the book), replacing the `unordered_map` (no hashing, no node allocated or freed per order). It assumes ids are non-negative and below `MAX_ID` (10,000,000).
+- **Page-fault fix:** `m_idToSlot` is filled with `-1` for all `MAX_ID` ids in the constructor (40 MB, touched once at startup), so it never grows or touches fresh memory while trading. The invariant checker only walks ids up to the highest one used.
+
 ## Operations
-Every function that can trade returns a `std::vector<Trade>`, one `Trade` per fill: `{ incomingId, restingId, price, qty }`. A trade always happens at the resting (waiting) order's price.
+Every function that can trade returns its trades, one `Trade` per fill: `{ incomingId, restingId, price, qty }` (v1 returns a new `std::vector<Trade>`; v2 returns a `const std::vector<Trade>&` to a list it reuses). A trade always happens at the resting (waiting) order's price. The descriptions below use v1's containers; v2 does the same steps with the structures above.
 
 1. **`addLimit(id, side, price, qty)` (limit order):** while the new order still has quantity and the best level on the opposite side crosses its price (a BUY crosses if its price ≥ best ask; a SELL crosses if its price ≤ best bid), trade with the order at the front of that level, for the smaller of the two quantities. Filled orders are removed, and empty levels are removed. Whatever quantity is left joins the back of the queue at its own price on its own side, and is recorded in the id map.
 2. **`addMarket(id, side, qty)` (market order):** "fill as much as possible right now, at any price". It runs the same matching loop with an extreme price (`INT_MAX` for a BUY, `INT_MIN` for a SELL), so every level on the opposite side crosses. A market order **never rests**: if the opposite side runs out first, the unfilled quantity is dropped.
@@ -41,6 +49,7 @@ Inside the class, `addLimit` and `addMarket` share one private function, `match(
 - `addLimit` rejects `price <= 0` or `qty <= 0`; `addMarket` rejects `qty <= 0`.
 - `addLimit` and `addMarket` reject an id that is already resting in the book. Without this check the id map entry would be overwritten, leaving an "orphan" order that can never be cancelled, and an order could trade against another order with its own id (a self-trade).
 - `changePrice` checks the new price **before** cancelling the old order. (An earlier version cancelled first, so a bad new price made the order disappear.)
+- v2 only: prices above `MAX_PRICE` (100,000 ticks) and ids outside `0 .. MAX_ID - 1` are rejected, because they index fixed-size arrays.
 - Rejected requests return an empty trade list (or `false`), and the book is left exactly as it was. Limitation: for `addLimit`/`addMarket`, "rejected" and "accepted but no trade" both return an empty list.
 
 ## Worked example
@@ -75,30 +84,51 @@ If a new order does not cross (e.g. BUY 70 @ 49.90), no trade happens: a new 49.
 In WSL, from the repo folder:
 ```
 cmake -S . -B build && cmake --build build
-./build/orderbook              # 123 PASS/FAIL checks
-./build/replay 100000 42       # seeded random replay: arguments are steps and seed
-./build/bench                  # timing, see Performance below
+./build/orderbook              # v1: 142 PASS/FAIL checks
+./build/orderbook_v2           # v2: 161 PASS/FAIL checks (the same 142 + 19 v2-only)
+./build/replay_v2 100000 42    # seeded random replay with invariant checks (also ./build/replay for v1)
+./build/tradelog 1000000 42 > /tmp/v1.txt && ./build/tradelog_v2 1000000 42 > /tmp/v2.txt && cmp /tmp/v1.txt /tmp/v2.txt && echo SAME
+./build/bench_v2               # throughput (also ./build/bench for v1)
+./build/latency_v2             # per-operation latency percentiles (also ./build/latency for v1)
+bash tools/bench_steps.sh      # rebuilds every v2 step from its commit and benchmarks them back-to-back
 ```
-- **Unit tests** (`src/main.cpp`, 123 checks): resting orders and cancel, the worked example above, partial fills on both sides, market orders (including into an empty side), reduce, price changes that do and don't trade, and edge cases (duplicate ids, zero/negative price and quantity, a rejected price change, exact-size fills, clearing a whole level or side, one tick away from crossing, every operation on an empty book).
-- **Invariants:** `checkInvariants()` verifies that the book is healthy: (1) never crossed (best bid < best ask), (2) no empty price levels, (3) every resting order has qty > 0, (4) every order sits at its own price on its own side, (5) the number of orders equals the number of id-map entries, (6) every id-map entry points at that exact order in its list.
-- **Random replay** (`src/replay.cpp`): 100,000 random operations (50% limit, 5% market, 25% cancel, 10% reduce, 10% price change; prices in a narrow band so orders cross often; cancels/reduces/price changes also hit ids that are already gone) from a fixed seed, with `checkInvariants()` after every step. The same seed always replays the same sequence, so any failure can be reproduced exactly. To check that it really catches bugs, two deliberate bugs were planted: removing the empty-level erase was caught at step 3, and matching with `<` instead of `<=` was caught at step 139.
+Three layers of checks, each catching what the others miss:
+- **Unit tests** (`src/main.cpp`, same file for v1 and v2): resting orders and cancel, the worked example above, partial fills on both sides, market orders (including into an empty side), reduce, price changes that do and don't trade, edge cases (duplicate ids, zero/negative price and quantity, a rejected price change, exact-size fills, clearing a whole level or side, one tick away from crossing, every operation on an empty book), and queue internals (a reused slot keeps time order, cancelling from the middle of a queue, the best price skipping an empty level, a sweep across several levels). v2 adds tests for the price range (`MAX_PRICE`) and order ids (`MAX_ID`, negative ids). These check the **rules**.
+- **Invariants + random replay:** `checkInvariants()` verifies that the book is healthy: (1) never crossed, (2) no empty price levels, (3) every resting order has qty > 0, (4) every order sits at its own price on its own side, (5) the number of orders equals the number of id entries, (6) every id points at that exact order. v2 adds: queue links are consistent both ways, every slot is either in use or on the free list, there are no stale id entries, and the stored best bid/ask equal the best found by walking the levels. `src/replay.cpp` runs 100,000 random operations (50% limit, 5% market, 25% cancel, 10% reduce, 10% price change; prices in a narrow band so orders cross often; cancels/reduces/price changes also hit ids that are already gone) from a fixed seed, with `checkInvariants()` after every step, so any failure reproduces exactly. These check the **structure**. Planted bugs to prove it: removing the empty-level erase was caught at step 3, matching with `<` instead of `<=` at step 139, and (v2) freeing a slot twice at step 3.
+- **Differential test** (`src/tradelog.cpp`): v1 is simple and already trusted, so it is the answer key for v2. Both run the same 1,000,000 random operations and print one line per operation (every trade with its ids, price and quantity; whether each cancel/reduce found its order; the best bid/ask and their volumes afterwards), and the two outputs are compared byte for byte. **They are identical for seeds 42, 7 and 2025** (3M operations, ~1.42M trades). This checks **every answer**: a planted bug that used the wrong price whenever a fill was exactly 7 shares passed all unit tests and the replay's invariant checks, and was caught by the differential test at operation 277.
 
-## Performance (v1 baseline)
-`src/bench.cpp` generates 1,000,000 operations up front (same mix and seed as the replay, so random-number generation is not timed), then times applying them to a fresh book with `std::chrono::steady_clock`, 5 runs. The invariants are checked once, after the timed part.
+## Performance
+**Workload:** `src/bench.cpp` generates 1,000,000 operations up front (same mix as the replay, seed 42, so random-number generation is not timed), then times applying them to a fresh book with `std::chrono::steady_clock`, 5 runs; the invariants are checked once, after the timed part. Every run of every version makes the same 473,109 trades. Prices stay within 101 ticks (~48 levels per side), and the book grows steadily to ~46,000 resting orders by the end (cancels pick random ids, most of them already gone). Single thread, g++ 13.3 with `-O2`, WSL2 Ubuntu 24.04 on a laptop.
 
-| Run | Time for 1M ops | Throughput | Per op |
-| --- | --- | --- | --- |
-| 1 | 0.116 s | 8.63 M ops/s | 115.9 ns |
-| 2 | 0.111 s | 9.05 M ops/s | 110.5 ns |
-| 3 | 0.110 s | 9.13 M ops/s | 109.6 ns |
-| 4 | 0.116 s | 8.61 M ops/s | 116.2 ns |
-| 5 | 0.118 s | 8.50 M ops/s | 117.6 ns |
+### Throughput: each v2 step
+Every step was rebuilt from its own commit and all versions were benchmarked in one session, alternating (v1, A, B, C, D, final, v1, …), 3 rounds × 5 runs = 15 runs each (`tools/bench_steps.sh`). Comparing numbers from different days is not reliable: v1 alone measured anywhere from ~104 to ~153 ns/op on different days with no code change.
 
-**Median: ~116 ns per operation (~8.6 M operations/second)**, single thread, g++ 13.3 with `-O2`, WSL2 Ubuntu 24.04 on a laptop. Every run made the same 473,109 trades and ended with a healthy book.
+| Version | What changed | Median ns/op | Fastest ns/op | vs v1 | Allocations per op |
+| --- | --- | --- | --- | --- | --- |
+| v1 | `std::map` + `std::list` + `unordered_map` | 112.2 | 107.5 | 1.00× | 1.32 |
+| A | + reuse the trades vector | 101.0 | 98.2 | 1.11× | 0.86 |
+| B | + order pool, index-linked queues | 91.9 | 88.1 | 1.22× | 0.54 |
+| C | + flat price arrays, tracked best bid/ask | 66.2 | 63.8 | 1.70× | 0.33 |
+| D | + id → slot vector instead of `unordered_map` | 38.1 | 37.1 | 2.94× | ~0.00005 |
+| **v2 final** | + pre-filled id vector (page-fault fix) | **33.6** | **32.9** | **3.34×** | ~0 |
 
-Notes on this number: prices stay within 101 ticks, so the book stays small (about 4,600 resting orders on about 48 price levels). It measures average cost (throughput), not the worst-case delay of a single operation. v2 will be measured on exactly the same workload.
+**v2: ~34 ns per operation (~30 M operations/second), 3.3× faster than v1.** Allocations were counted by replacing the global `operator new` with a counting version. Each step's gain applies to the time that is left, so the gains multiply rather than add. The biggest single step was D: the hash map was used on almost every operation (a duplicate check and an insert on every add, a lookup and an erase on every cancel and every fully filled order), and each use hashed the id and followed a pointer to a separately allocated node.
+
+### Latency: per operation
+`src/latency.cpp` runs the same 1M operations but reads the clock before and after **each** operation, stores the 1M durations, sorts them and reports percentiles (p99 = only 1 operation in 100 is slower). Reading the clock twice costs ~21 ns, which is included in every number below (so per-op numbers look slower than the throughput above). Average of runs 2–3; ns:
+
+| | p50 | p90 | p99 | p99.9 | p99.99 | max |
+| --- | --- | --- | --- | --- | --- | --- |
+| v1 | 112 | 248 | 491 | 752 | ~10,000 | ~1.1 ms |
+| v2 final | 52 | 93 | 166 | 263 | ~3,600 | ~0.25 ms |
+| v2 better by | 2.2× | 2.7× | 3.0× | 2.9× | ~2.8× | ~4× |
+
+What the latency measurements showed:
+- **A faster average does not mean a faster tail.** Before the page-fault fix, v2 (step D) was 2.9× faster on average but only 2.4× better at p99.9, and for limit orders its p99.9 was *worse* than v1's (~1.2 µs vs ~0.8 µs). The cause was page faults: `m_idToSlot` grew by 4 bytes per new id, so every 1,024th new id was the first write to a fresh 4 KB page (~1 µs), which is 1 limit order in ~1,000, exactly the p99.9 position. Filling the vector once in the constructor brought limit p99.9 down to ~300 ns and also made the average ~12% faster (no growth, no copying, no resize call per new order).
+- **The slowest single operations were containers growing:** in v1, the `unordered_map` rebuilding its bucket table (~1–1.5 ms); in v2 before the fix, `m_idToSlot` doubling and copying (~0.5 ms, at ids 195,489 and 390,969). These repeat at the same operation every run (the operations are seeded). The remaining v2 max (~0.25 ms) is most likely the order pool doubling; reserving the pool up front would remove it.
+- **p99.99 and the occasional multi-millisecond max are the machine, not the code:** the OS interrupting the program, other programs, WSL. They land on a different operation each run, so the max is reported as a rough figure, not a precise one. Real trading systems reduce this by reserving a CPU core for the trading thread.
 
 ## Roadmap
-- **v1 (done):** correct and tested (`std::map` + `std::list` + `std::unordered_map`), ~116 ns/op baseline
-- **v2:** fast (flat arrays of price levels, preallocated orders, no allocation on the hot path), benchmarked against v1
-- **v3:** multithreaded pipeline with a lock-free queue
+- **v1 (done):** correct and tested (`std::map` + `std::list` + `std::unordered_map`), ~112 ns/op
+- **v2 (done):** order pool, flat price arrays, id → slot vector, no allocation on the hot path; checked against v1 by a differential test; ~34 ns/op (3.3× faster), p99.9 263 ns vs 752 ns
+- **v3:** multithreaded pipeline (order generator → matching engine → trade logger) with a lock-free single-producer/single-consumer queue, measured against a mutex queue
