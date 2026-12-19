@@ -306,6 +306,73 @@ int main()
         && bad.checkInvariants() && s1.checkInvariants() && s2.checkInvariants(),
         "invariants hold on all test books");
 
+        // ---- queue internals: slot reuse, cancel in the middle, best price after a level empties ----
+    // (written for v2's pool + linked queues + tracked best price; v1 must give the same answers)
+    OrderBook q1;
+    q1.addLimit(1, Side::Buy, 100, 10);
+    q1.addLimit(2, Side::Buy, 100, 10);
+    q1.addLimit(3, Side::Buy, 100, 10);
+    q1.cancel(1);                                             // frees #1's slot
+    q1.addLimit(4, Side::Buy, 100, 10);                       // v2: reuses that freed slot (slot 0)
+    std::vector<Trade> q1t = q1.addLimit(5, Side::Sell, 100, 25);
+    check(q1t.size() == 3, "reused slot: three trades");
+    check(q1t.size() == 3 && q1t[0].restingId == 2 && q1t[1].restingId == 3 && q1t[2].restingId == 4,
+          "reused slot: time order #2, #3, #4 (queue order, not slot order)");
+    check(q1t.size() == 3 && q1t[0].qty == 10 && q1t[1].qty == 10 && q1t[2].qty == 5, "reused slot: 10, 10, 5");
+    check(q1.volumeAt(Side::Buy, 100) == 5, "#4 has 5 left");
+
+    OrderBook q2;
+    q2.addLimit(1, Side::Buy, 100, 10);
+    q2.addLimit(2, Side::Buy, 100, 10);
+    q2.addLimit(3, Side::Buy, 100, 10);
+    check(q2.cancel(2), "cancel the middle order");
+    check(q2.checkInvariants(), "links still correct right after the middle cancel");
+    std::vector<Trade> q2t = q2.addLimit(4, Side::Sell, 100, 15);
+    check(q2t.size() == 2 && q2t[0].restingId == 1 && q2t[0].qty == 10
+          && q2t[1].restingId == 3 && q2t[1].qty == 5, "after middle cancel: #1 10, then #3 5");
+    check(q2.cancel(3) && !q2.hasBid(), "last order gone: level and side empty");
+    q2.addLimit(5, Side::Buy, 100, 7);                        // empty level used again
+    check(q2.bestBid() == 100 && q2.volumeAt(Side::Buy, 100) == 7, "emptied level reused correctly");
+
+    OrderBook q3;
+    q3.addLimit(1, Side::Buy, 100, 10);
+    q3.addLimit(2, Side::Buy, 98, 10);                        // gap: nothing at 99
+    q3.addLimit(3, Side::Sell, 100, 10);                      // takes all of 100
+    check(q3.hasBid() && q3.bestBid() == 98, "best bid skips the empty 99, lands on 98");
+    check(!q3.hasAsk(), "the sell was fully filled, nothing rests");
+    q3.addLimit(4, Side::Sell, 98, 10);                       // takes all of 98
+    check(!q3.hasBid(), "last bid level gone: no bids");
+
+    OrderBook q4;
+    q4.addLimit(1, Side::Buy, 100, 10);
+    q4.addLimit(2, Side::Buy, 98, 10);
+    check(q4.cancel(2) && q4.bestBid() == 100, "a non-best level empties: best bid stays 100");
+    q4.addLimit(3, Side::Sell, 103, 10);
+    q4.addLimit(4, Side::Sell, 101, 10);
+    check(q4.cancel(3) && q4.bestAsk() == 101, "a non-best ask level empties: best ask stays 101");
+
+    OrderBook q5;                                             // one order sweeps three ask levels
+    q5.addLimit(1, Side::Sell, 101, 10);
+    q5.addLimit(2, Side::Sell, 102, 10);
+    q5.addLimit(3, Side::Sell, 104, 10);
+    q5.addLimit(4, Side::Sell, 106, 10);
+    std::vector<Trade> q5t = q5.addLimit(5, Side::Buy, 104, 35);
+    check(q5t.size() == 3 && q5t[0].price == 101 && q5t[1].price == 102 && q5t[2].price == 104,
+          "sweep: trades at 101, 102, 104 (resting prices)");
+    check(q5.bestBid() == 104 && q5.volumeAt(Side::Buy, 104) == 5, "sweep: leftover 5 rests as the best bid");
+    check(q5.bestAsk() == 106, "sweep: best ask moved to 106");
+
+    OrderBook q6;                                             // keep a COPY of the trades (v2 reuses its vector)
+    q6.addLimit(1, Side::Sell, 100, 10);
+    q6.addLimit(2, Side::Sell, 101, 10);
+    std::vector<Trade> keep = q6.addLimit(3, Side::Buy, 100, 10);
+    q6.addLimit(4, Side::Buy, 101, 10);                       // next call overwrites v2's internal vector
+    check(keep.size() == 1 && keep[0].restingId == 1, "a copied trade list survives the next call");
+
+    check(q1.checkInvariants() && q2.checkInvariants() && q3.checkInvariants()
+        && q4.checkInvariants() && q5.checkInvariants() && q6.checkInvariants(),
+        "invariants hold on the queue-internals books");
+
 #ifdef USE_V2
     // ---- price range (v2 step C: flat price array, prices 1..MAX_PRICE) ----
     OrderBook pr;
