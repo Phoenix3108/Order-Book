@@ -28,7 +28,7 @@ class Ring
         }
 
     private:
-        std::atomic<int> m_head{0};
-        std::atomic<int> m_tail{0};
-        T buff[N];
+        alignas(64) std::atomic<int> m_head{0};
+        alignas(64) std::atomic<int> m_tail{0};
+        alignas(64) T buff[N];
 };

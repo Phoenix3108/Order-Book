@@ -1,5 +1,7 @@
 # Order Book: a limit order book and matching engine in C++
 
+**At a glance:** v1 (standard containers) ~112 ns/op → v2 (pool, flat arrays, no allocation on the hot path) **~34 ns/op, 3.3× faster**, checked against v1 on 3M operations → v3 (3-thread pipeline) with a lock-free SPSC ring instead of mutex queues: **~3× more throughput and ~50× lower median latency (28 µs → 0.57 µs)** than the mutex version, output byte-identical to v2, ThreadSanitizer clean.
+
 ## What it does
 The order book receives buy and sell orders for one instrument. Each new order is first matched against the waiting orders on the opposite side. Anything that is not filled (the whole order, or what is left after a partial fill) waits in the book on its own side until it is matched or cancelled.
 
@@ -91,6 +93,14 @@ cmake -S . -B build && cmake --build build
 ./build/bench_v2               # throughput (also ./build/bench for v1)
 ./build/latency_v2             # per-operation latency percentiles (also ./build/latency for v1)
 bash tools/bench_steps.sh      # rebuilds every v2 step from its commit and benchmarks them back-to-back
+
+# v3
+./build/ring_test              # 21 single-thread checks of the SPSC ring
+./build/ring_stress            # 2 threads, 10M items through the ring: all in order + ns/item
+./build/pipeline > /tmp/v3.txt && cmp /tmp/v2.txt /tmp/v3.txt && echo SAME            # mutex pipeline vs v2
+./build/pipeline_ring > /tmp/v3r.txt && cmp /tmp/v2.txt /tmp/v3r.txt && echo SAME     # ring pipeline vs v2
+./build/pipeline_ring bench    # throughput     (modes: bench | latency | paced <gap_ns>; pipeline also has prefill | nolog)
+./build/pipeline_ring paced 2000   # end-to-end latency percentiles, one op every 2 µs
 ```
 Three layers of checks, each catching what the others miss:
 - **Unit tests** (`src/main.cpp`, same file for v1 and v2): resting orders and cancel, the worked example above, partial fills on both sides, market orders (including into an empty side), reduce, price changes that do and don't trade, edge cases (duplicate ids, zero/negative price and quantity, a rejected price change, exact-size fills, clearing a whole level or side, one tick away from crossing, every operation on an empty book), and queue internals (a reused slot keeps time order, cancelling from the middle of a queue, the best price skipping an empty level, a sweep across several levels). v2 adds tests for the price range (`MAX_PRICE`) and order ids (`MAX_ID`, negative ids). These check the **rules**.
@@ -128,7 +138,102 @@ What the latency measurements showed:
 - **The slowest single operations were containers growing:** in v1, the `unordered_map` rebuilding its bucket table (~1–1.5 ms); in v2 before the fix, `m_idToSlot` doubling and copying (~0.5 ms, at ids 195,489 and 390,969). These repeat at the same operation every run (the operations are seeded). The remaining v2 max (~0.25 ms) is most likely the order pool doubling; reserving the pool up front would remove it.
 - **p99.99 and the occasional multi-millisecond max are the machine, not the code:** the OS interrupting the program, other programs, WSL. They land on a different operation each run, so the max is reported as a rough figure, not a precise one. Real trading systems reduce this by reserving a CPU core for the trading thread.
 
+## v3: multithreaded pipeline
+
+### Design
+```
+generator ──belt 1──▶ engine (owns the v2 book) ──belt 2──▶ logger
+   Op                    applies the op, builds a Result        prints / records it
+```
+- **Three threads, one job each.** The generator sends the same 1M seeded operations as the benchmarks; the engine applies each one to a v2 `OrderBook` and builds a `Result` (the op's trades, whether a cancel/reduce found its order, best bid/ask and their volumes); the logger prints one line per op in exactly `tradelog`'s format (or, in the timing modes, only records counts and latencies).
+- **Only the engine thread ever touches the book**, so the book needs no lock. Every operation touches shared parts of it (best prices, pool, free list, id vector), so splitting the book between threads would need locking everywhere.
+- **The engine copies the trades into the Result.** v2 returns a reference to a trade list it reuses on the next call; the logger reads the Result later, while the engine is already on the next op, so keeping the reference would print the wrong trades (and be a data race).
+- **Shutdown:** a STOP message (`type = -1`, then `opIndex = -1`) travels through both belts behind the last real op, so it can never overtake one. Each thread passes it on and exits; if the engine did not pass it on, the logger would wait forever.
+- **Each belt has exactly one producer and one consumer.** That is what makes the lock-free ring below possible.
+
+The belts were built twice, with the rest of the program unchanged:
+
+1. **Mutex + condition variable queue** (`src/v3/pipeline.cpp`): a `std::deque` guarded by a `std::mutex`. `pop` waits on a `std::condition_variable` while the queue is empty (`wait` releases the lock and sleeps; `push` calls `notify_one` after releasing the lock). Unbounded: a fast producer can pile up any number of items.
+2. **Lock-free SPSC ring** (`src/v3/ring.h`, `src/v3/pipeline_ring.cpp`): `Ring<T, N>` is a fixed array of N slots with two indices, `head` (next slot to read, written **only** by the consumer) and `tail` (next slot to write, written **only** by the producer). Empty is `head == tail`; full is `(tail + 1) % N == head`, so one slot always stays free (otherwise full would look like empty). Each slot belongs to one side at a time, and moving an index is what hands it over:
+   - `push`: read own `tail` (relaxed) → `head.load(acquire)`, if full return false → write the slot → `tail.store(next, release)`
+   - `pop`: read own `head` (relaxed) → `tail.load(acquire)`, if empty return false → copy the slot out → `head.store(next, release)`
+   
+   **Release/acquire** is the whole synchronisation: everything the producer wrote before its release store (the slot's data) is visible to a consumer whose acquire load sees the new `tail`, and the same in reverse for `head` (the consumer has finished reading a slot before the producer reuses it). The indices must be `std::atomic` even though each has one writer: with plain `int`s the compiler may keep the other side's index in a register forever, and the data write and index write may become visible in the other order (a data race, undefined behaviour). On x86 release stores and acquire loads are plain `mov` instructions, unlike the default `seq_cst`, which drains the store buffer on every store. Callers **busy-spin** (`while (!ring.push(x)) {}`), so a waiting thread never sleeps. The ring is **bounded** (1,024 slots): a producer can only get 1,023 items ahead, which keeps memory fixed (backpressure).
+
+### Correctness
+- **Same answers as v2:** in its normal mode each pipeline prints one line per op in `tradelog`'s format, and both outputs are **byte-identical to `tradelog_v2`** for all 1,000,000 operations (seed 42), including under ThreadSanitizer. This checks that no op is lost, doubled or reordered, and that the copied trades are not overwritten.
+- **ThreadSanitizer** (`-fsanitize=thread`; on this WSL kernel it needs `setarch $(uname -m) -R ./prog`): no warnings for `pipeline`, `pipeline_ring` and `ring_stress`. (In practice programs it did report a deliberate race: a shared counter incremented by two threads without a lock.)
+- **Ring tests:** `src/v3/ring_test.cpp` (21 checks: empty, fill until full, empty in order, 100 rounds of wrapping around the array, and a hand-traced sequence of pushes and pops including a push that fails because the ring is full). `src/v3/ring_stress.cpp`: a producer thread pushes 0 … 9,999,999 and a consumer thread checks that every number arrives in order: **0 mismatches**.
+
+### Performance
+Machine: Intel i7-14700HX laptop (hybrid: 8 performance cores with 2 hyper-threads each + 12 efficiency cores = 28 logical CPUs), WSL2 Ubuntu 24.04, g++ 13.3 `-O2`. Same 1M operations as above. Each program was run several times, alternating; numbers are typical values, not best runs.
+
+**Handing one item between two threads:**
+
+| Queue | ns per item (1 producer → 1 consumer) |
+| --- | --- |
+| mutex + condition variable | ~123 |
+| **SPSC ring** | **~15** (13–28 run to run) |
+
+**Pipeline throughput (`bench`: the generator sends as fast as it can):**
+
+| | ns/op | vs mutex pipeline |
+| --- | --- | --- |
+| v2, single thread (no pipeline) | 33.6 | — |
+| mutex pipeline | ~830 (785–925) | 1× |
+| **ring pipeline** | **~275 (256–290)** | **~3×** |
+
+Threads do not make this workload faster than one thread: the book itself needs ~34 ns per op, and every hand-off between cores costs more than that. What v3 measures is the cost of that hand-off, and how much the queue design changes it.
+
+**With real output, single thread vs pipeline.** In the timing modes the logger only counts, which is the best case for a single thread. With every op printed (1M lines, the same file both ways, `cmp`-identical):
+
+| | real time | user CPU |
+| --- | --- | --- |
+| `tradelog_v2` (one thread: match, then format and write the line) | 0.580 s | 0.523 s |
+| `pipeline_ring` (engine and logger on different cores) | 0.634 s | 1.823 s |
+
+The pipeline is slightly slower. Formatting and writing the lines takes ~0.55 s, while the matching takes ~0.034 s (~6% of the work). In a pipeline the stages overlap, so the total is set by the slowest stage (now the logger), and overlapping can hide at most the other stages' ~34 ms, less than the hand-offs add (Amdahl's law). The user time is ~3× the real time because all three threads stay busy: two of them spin while waiting for the logger. A pipeline pays off when the stages are of similar size, when the slow work is off the critical path (logging, saving to disk, analytics: the answer to an order does not have to wait for its log line), or when that work sometimes stalls (a slow disk write stays in the logger's thread while the engine keeps matching, with the ring absorbing up to 1,023 ops). In this test the printed line *is* the answer, so there is nothing to take off the path.
+
+**Where the mutex pipeline's time went** (found by removing one piece at a time; `pipeline` modes):
+
+| Mode | What runs | ns/op | user / sys CPU time |
+| --- | --- | --- | --- |
+| `bench` | generator → engine → logger | ~850 | 0.51 s / **0.57 s** |
+| `prefill` | belt 1 filled before the clock starts (no generator thread) | ~780 | — / 0.56 s |
+| `nolog` | as prefill, and the engine sends nothing to belt 2 | ~155 | — / **0.05 s** |
+
+- **More CPU time was spent inside the kernel (sys) than in the program (user).** Counting the condition-variable waits showed the consumers rarely found a queue empty (belt 1: 0 waits, belt 2: ~2% of ops), so most of the sleeping happened inside `lock()`: two threads fighting over the same mutex, which puts the loser to sleep in the kernel (a futex) and costs a system call to wake it.
+- **The engine → logger hand-off on belt 2 cost ~600 ns per op** (prefill vs nolog) and almost all of the kernel time; the generator → engine fight on belt 1 cost ~70 ns.
+- **The engine alone is ~155 ns, not 34:** an uncontended lock/unlock per pop, building each Result, copying the trades vector (an allocation), and the book's constructor inside the timed part.
+- **The ring pipeline is still ~8× slower than one thread** because every op moves a ~70-byte Result (two cache lines) and a heap-allocated trades vector from the engine's core to the logger's core, and the vector is allocated on one thread and freed on the other.
+
+**End-to-end latency** (`latency` / `paced <gap>`): the generator stamps each op with a time, the logger subtracts it from the time it receives the op's Result, and the 1M latencies are sorted into percentiles. In `paced` mode the generator sends one op every `gap` ns (busy-waiting until each op is due) and stamps the time the op **was due**, not the time it was actually pushed. Otherwise a generator that got stuck would also stop the clock for every op it delayed, and the worst latencies would be left out of the results ("coordinated omission").
+
+| Gap between ops | mutex p50 | **ring p50** | mutex p99 | ring p99 | ring p99.9 |
+| --- | --- | --- | --- | --- | --- |
+| 0 (flood: all 1M at once) | 363 ms | — | 720 ms | — | — |
+| 10 µs | 27 µs | **0.57 µs** | 0.65 ms | 0.10 ms | 15.9 ms |
+| 2 µs | 29 µs | **0.57 µs** | ~5 ms | 0.53 ms | 13.4 ms |
+| 1 µs | 30 ms (over capacity) | **0.55 µs** | 120 ms | 15.6 ms | 22.9 ms |
+| 500 ns | — | **0.57 µs** | — | 15.1 ms | 17.6 ms |
+| 300 ns | — | 1.07 ms (over capacity) | — | 21 ms | 22 ms |
+
+What the latency measurements showed:
+- **Flooding measures the queue, not the pipeline.** When all 1M ops arrive at once, an op's latency is just its place in the line (p50 ≈ half the run time). Latency has to be measured at a rate the system can keep up with.
+- **With a sleeping consumer, the floor is the wake-up, not the work.** The mutex pipeline's median stayed at ~27–29 µs even at light load: whenever a queue ran empty the consumer slept, and waking it took ~25–30 µs on this machine (a virtual machine makes this slower), about 30× the ~1 µs of actual work. The ring's consumers never sleep, so the median dropped **~50×, to ~0.57 µs**.
+- **Capacity:** the mutex pipeline could not keep up with one op per µs (it needed ~1.1 µs per op); the ring pipeline keeps up down to ~500 ns and falls behind at 300 ns. Past capacity the line grows for the whole run and latency explodes, for both.
+- **The tail did not improve:** p99.9 stayed at ~13–24 ms with the ring. These are stalls of many milliseconds in which a thread does not run at all (the OS, or Windows pausing the WSL virtual machine); thousands of ops pile up behind each one. Spinning cannot prevent a thread from being paused, so this needs control of the machine (reserved cores, native Linux), not a faster queue. It is also why p90 rises at the shorter gaps: with less spare time per op, the backlog after a stall takes longer to drain.
+
+**Two experiments that did not change anything measurable:**
+- **`alignas(64)` on the ring's indices** (giving `head`, `tail` and the slots each their own 64-byte cache line, against false sharing): `ring_stress` median 23 → 19 ns, but the run-to-run spread (11–32 ns) is bigger than that, and the pipeline was unchanged (~265–285 ns/op). The reason: the producer reads `head` on every push and the consumer changes it on every pop (and the same for `tail`), so both lines move between the cores on every item anyway. That is true sharing, which padding cannot remove. Kept, since it costs nothing.
+- **Pinning the process to three CPUs** (`taskset -c 2,4,6`): throughput unchanged (~270–292 ns/op either way). One pinned `paced 2000` run had a smaller tail than one unpinned run, but the tail varies that much between unpinned runs too, so no conclusion. Under WSL, Linux only pins threads to *virtual* CPUs; Windows still decides which real core (performance or efficiency) runs each one.
+
+### What I would try next
+- **Read the other side's index less often:** the producer keeps a private copy of `head` and only reloads it when its copy says the ring is full (the consumer does the same with `tail` when its copy says empty). That removes most of the cross-core traffic on the indices, which `alignas` alone could not.
+- **No allocation per op:** a Result with a fixed-size trade array (or moving the vector instead of copying it), so nothing is allocated on one thread and freed on another.
+- **Native Linux with reserved cores** (`isolcpus`, pinning to specific performance cores) to attack the millisecond tail, and a clean false-sharing demo (two threads incrementing neighbouring vs padded counters).
+
 ## Roadmap
 - **v1 (done):** correct and tested (`std::map` + `std::list` + `std::unordered_map`), ~112 ns/op
 - **v2 (done):** order pool, flat price arrays, id → slot vector, no allocation on the hot path; checked against v1 by a differential test; ~34 ns/op (3.3× faster), p99.9 263 ns vs 752 ns
-- **v3:** multithreaded pipeline (order generator → matching engine → trade logger) with a lock-free single-producer/single-consumer queue, measured against a mutex queue
+- **v3 (done):** 3-thread pipeline (generator → engine → logger); mutex/condvar queues vs a lock-free SPSC ring; output byte-identical to v2, TSan clean; ring pipeline ~275 ns/op vs ~830 (3×), median latency 0.57 µs vs ~28 µs (~50×)
